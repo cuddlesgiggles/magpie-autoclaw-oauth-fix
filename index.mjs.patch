@@ -1,5 +1,5 @@
 --- ./index.mjs.orig	2026-12-08 16:43:52.787084000 +0800
-+++ C:/Users/cuddl/.config/magpie/plugins/node_modules/@magpie-community/opencode-autoclaw-auth/index.mjs	2026-12-08 16:43:36.733994200 +0800
++++ C:/Users/cuddl/.config/magpie/plugins/node_modules/@magpie-community/opencode-autoclaw-auth/index.mjs	2026-12-08 17:02:03.609985400 +0800
 @@ -1332,6 +1332,26 @@
    return { status: response.status, code: parsed.code, msg: parsed.msg ?? parsed.message, data: parsed.data, banned: bannedSaid(parsed) };
  }
@@ -36,7 +36,7 @@
          }
          const t = tokenFields(res.data);
          // GUI 显示名：拉 user-profile 取昵称/手机号（登录响应的 user_name 常为空 → 显示「已登录」）
-@@ -3041,6 +3061,8 @@
+@@ -3041,8 +3061,18 @@
      oauthState: "",
      // /open-auth 从上游授权页地址里读出的 state；回调必须原样带回（防 login CSRF）
      expectedOauthState: null,
@@ -44,17 +44,57 @@
 +    final: { phase: "running", account: "", error: "" },
      error: null,
    };
++
++  /** 登录诊断日志：换码失败（如 631001）时能回看确切请求与上游原始返回。 */
++  const dbg = (tag, obj) => {
++    try {
++      writeFileSync(`${homedir()}/.cache/magpie/autoclaw-oauth-debug.log`,
++        `[${new Date().toISOString()}] ${tag} ${JSON.stringify(obj)}\n`, { flag: "a" });
++    } catch { /* 诊断日志失败不影响登录 */ }
++  };
    const waiters = [];
-@@ -3155,7 +3177,7 @@
+   const notify = () => { while (waiters.length) waiters.shift()(); };
+   const waitFor = (timeoutMs, what) => new Promise((resolve, reject) => {
+@@ -3155,7 +3185,8 @@
            method: "POST", body: JSON.stringify(bodyObj), base: GLOBAL_HOST,
          });
          if (r.code !== 0 || !r.data) {
 -          send(200, "application/json", JSON.stringify({ error: `获取授权页失败: ${r.msg ?? `code ${r.code}`}` }));
++          dbg("open-auth-fail", { vendor, navigate_uri: redirectUri, hasReceipt: !!state.captchaReceipt, code: r.code, msg: r.msg });
 +          send(200, "application/json", JSON.stringify({ error: `获取授权页失败: ${authErrorText(r)}` }));
            return;
          }
          const authorizeUrl = String(r.data.oauth_url ?? r.data.url ?? r.data.login_url ?? r.data.auth_url ?? r.data.verify_url ?? "");
-@@ -3187,7 +3209,7 @@
+@@ -3171,6 +3202,16 @@
+           return;
+         }
+         state.expectedOauthState = handedOutState;
++        let authorizeQuery = {};
++        try {
++          const au = new URL(authorizeUrl);
++          for (const k of ["redirect_uri", "client_id", "response_type", "scope", "code_challenge", "code_challenge_method", "state"]) {
++            if (au.searchParams.has(k)) authorizeQuery[k] = String(au.searchParams.get(k)).slice(0, 120);
++          }
++          authorizeQuery.__host = au.host;
++          authorizeQuery.__path = au.pathname;
++        } catch { /* 非法 URL 时忽略 */ }
++        dbg("open-auth-ok", { vendor, navigate_uri: redirectUri, state: handedOutState, hasReceipt: !!state.captchaReceipt, authorizeQuery });
+         send(200, "application/json", JSON.stringify({ url: authorizeUrl }));
+       })().catch((e) => send(200, "application/json", JSON.stringify({ error: `获取授权页失败: ${e?.message ?? e}` })));
+       return;
+@@ -3183,11 +3224,19 @@
+       const code = url.searchParams.get("code");
+       const cbState = url.searchParams.get("state") ?? "";
+       const accepted = !!code && state.expectedOauthState !== null && cbState === state.expectedOauthState;
++      dbg("callback-hit", {
++        codeHead: String(code || "").slice(0, 12),
++        codeLen: String(code || "").length,
++        codeHasSpace: /\s/.test(String(code || "")),
++        codeHasPlus: String(code || "").includes("+"),
++        state: cbState, expected: state.expectedOauthState, accepted,
++        rawQuery: String(req.url || "").slice(0, 400),
++      });
+       if (accepted) {
          state.oauthCode = code;
          state.oauthState = cbState;
          notify();
@@ -63,7 +103,7 @@
        } else {
          // 拒收但不动会话状态：之后到达的合法回调仍能完成登录
          const note = !code ? undefined
-@@ -3198,6 +3220,12 @@
+@@ -3198,6 +3247,12 @@
        return;
      }
  
@@ -76,48 +116,105 @@
      if (url.pathname === "/abort" && req.method === "POST") {
        readBody().then((j) => {
          state.error = String(j.reason ?? "用户取消");
-@@ -3239,7 +3267,7 @@
+@@ -3237,40 +3292,66 @@
+   const sessionTimer = setTimeout(closeServer, OAUTH_SESSION_TIMEOUT_MS);
+   sessionTimer.unref?.();
  
++  const runExchange = async () => {
++    const port = await serverReady;
++    const guide = `http://127.0.0.1:${port}/${keyed}`;
++    const redirectUri = `http://localhost:${port}/auth/callback-${vendor}`;
++    try {
++      if (openFn) openFn(guide); // Optional test hook; production uses the host URL.
++      const code = await waitFor(5 * 60 * 1000, "浏览器登录");
++      dbg("exchange-req", { vendor, navigate_uri: redirectUri, state: state.oauthState, device_id: deviceId, code, codeLen: String(code).length });
++      const res = await callEnvelope(`/userapi/overseasv1/${vendor}-oauth-login`, {
++        method: "POST",
++        body: JSON.stringify({ source_id: PRODUCT, device_id: deviceId, code, state: state.oauthState, navigate_uri: redirectUri }),
++        base: GLOBAL_HOST,
++      });
++      dbg("exchange-res", { code: res.code, msg: res.msg });
++      if (res.code !== 0 || !res.data?.access_token) {
++        let hint = "";
++        // 实测：z.ai 授权页在 chat.z.ai，对国内手机号注册的账号会做地区判定，
++        // 发出的 code 不被 AutoClaw 国际版换码端点接受（固定 631001），
++        // 用假 code 打同一端点也是 631001 —— 说明是 code 被拒，不是请求格式问题。
++        if (vendor === "zai" && Number(res.code) === 631001) {
++          hint = "（该 z.ai 账号可能被判为非国际版，多见于国内手机号注册。请改用「Google 账号」登录，或改用 AutoClaw 国内版（手机号验证码）添加，也可用「粘贴 accessToken 登录」）";
++        }
++        const why = `登录失败: ${authErrorText(res)}${hint}`;
++        state.final = { phase: "error", account: "", error: why };
++        dbg("exchange-hint", { vendor, code: res.code, hint: !!hint });
++        return { type: "failed", error: why };
++      }
++      const t = tokenFields(res.data);
++      // GUI 显示名：拉 user-profile 取昵称（Google/z.ai 账号通常有昵称或邮箱）
++      const profile = await fetchUserProfile(t.access, GLOBAL_HOST, deviceId);
++      const displayName = accountDisplayName(profile, `${vendor} 账号`);
++      state.final = { phase: "ok", account: displayName, error: "" };
++      dbg("exchange-ok", { uid: nonEmptyString(res.data.user_id) ?? null, account: displayName });
++      return {
++        type: "success",
++        ...t,
++        accountId: displayName,
++        email: displayName,
++        uid: nonEmptyString(res.data.user_id) ?? undefined,
++      };
++    } catch (e) {
++      state.final = { phase: "error", account: "", error: String(e?.message ?? e) };
++      dbg("exchange-throw", { error: String(e?.message ?? e) });
++      throw e;
++    } finally {
++      sessionDone = true;
++      // 让回调页先取走真实结果（页面 400ms 轮询一次），再释放端口
++      setTimeout(closeServer, 15_000);
++    }
++  };
++
    return {
      url: `http://127.0.0.1:${fixedPort}/${keyed}`, // The host opens this only after listen succeeds.
 -    instructions: `本地登录页已就绪（未自动打开时手动访问 http://127.0.0.1:${fixedPort}/${keyed} ）：请完成滑块验证并登录授权，完成后自动返回 magpie。`,
 +    instructions: `本地登录页已就绪（未自动打开时手动访问 http://127.0.0.1:${fixedPort}/${keyed} ）：请完成滑块验证并登录授权，完成后自动返回 magpie。若滑块在此窗口加载失败，请把上面这个完整地址复制到系统浏览器（Edge/Chrome）打开完成验证，回调仍会回到 magpie。`,
      method: "auto",
-     async callback() {
-       const port = await serverReady;
-@@ -3254,12 +3282,15 @@
-           base: GLOBAL_HOST,
-         });
-         if (res.code !== 0 || !res.data?.access_token) {
+-    async callback() {
+-      const port = await serverReady;
+-      const guide = `http://127.0.0.1:${port}/${keyed}`;
+-      const redirectUri = `http://localhost:${port}/auth/callback-${vendor}`;
+-      try {
+-        if (openFn) openFn(guide); // Optional test hook; production uses the host URL.
+-        const code = await waitFor(5 * 60 * 1000, "浏览器登录");
+-        const res = await callEnvelope(`/userapi/overseasv1/${vendor}-oauth-login`, {
+-          method: "POST",
+-          body: JSON.stringify({ source_id: PRODUCT, device_id: deviceId, code, state: state.oauthState, navigate_uri: redirectUri }),
+-          base: GLOBAL_HOST,
+-        });
+-        if (res.code !== 0 || !res.data?.access_token) {
 -          return { type: "failed", error: `登录失败: ${res.msg ?? `code ${res.code}`}` };
-+          const why = `登录失败: ${authErrorText(res)}`;
-+          state.final = { phase: "error", account: "", error: why };
-+          return { type: "failed", error: why };
-         }
-         const t = tokenFields(res.data);
-         // GUI 显示名：拉 user-profile 取昵称（Google/z.ai 账号通常有昵称或邮箱）
-         const profile = await fetchUserProfile(t.access, GLOBAL_HOST, deviceId);
-         const displayName = accountDisplayName(profile, `${vendor} 账号`);
-+        state.final = { phase: "ok", account: displayName, error: "" };
-         return {
-           type: "success",
-           ...t,
-@@ -3267,9 +3298,13 @@
-           email: displayName,
-           uid: nonEmptyString(res.data.user_id) ?? undefined,
-         };
-+      } catch (e) {
-+        state.final = { phase: "error", account: "", error: String(e?.message ?? e) };
-+        throw e;
-       } finally {
-         sessionDone = true;
+-        }
+-        const t = tokenFields(res.data);
+-        // GUI 显示名：拉 user-profile 取昵称（Google/z.ai 账号通常有昵称或邮箱）
+-        const profile = await fetchUserProfile(t.access, GLOBAL_HOST, deviceId);
+-        const displayName = accountDisplayName(profile, `${vendor} 账号`);
+-        return {
+-          type: "success",
+-          ...t,
+-          accountId: displayName,
+-          email: displayName,
+-          uid: nonEmptyString(res.data.user_id) ?? undefined,
+-        };
+-      } finally {
+-        sessionDone = true;
 -        closeServer();
-+        // 让回调页先取走真实结果（页面 400ms 轮询一次），再释放端口
-+        setTimeout(closeServer, 15_000);
-       }
+-      }
++    callback() {
++      // 授权码是一次性的：宿主重复调用 callback（重试/重复提交）时，
++      // 再换一次必然 631001。同一会话只执行一次，后续复用同一结果。
++      if (!state.exchangePromise) state.exchangePromise = runExchange();
++      return state.exchangePromise;
      },
    };
-@@ -3335,7 +3370,10 @@
+ }
+@@ -3335,7 +3416,10 @@
      msg("正在加载安全验证组件…","warn");
      await loadCaptchaLib();
      if(!window.initAliyunCaptcha){
@@ -129,7 +226,7 @@
      }
      // ⚠️ 官方流程：init → warmup ≥2.1s → 程序化 click 隐藏按钮 → 组件弹出验证窗。
      // click 太快组件未就绪 → 弹出空白框（实测踩坑）。等待 2.3s。
-@@ -3344,7 +3382,10 @@
+@@ -3344,7 +3428,10 @@
          captchaVerifyCallback:(params)=>{
            const receipt=typeof params==="string"?params:(params&&typeof params.captchaVerifyParam==="string"?params.captchaVerifyParam:JSON.stringify(params||{}));
            fetch("/captcha${q}",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({receipt})})
@@ -141,7 +238,7 @@
            return {captchaResult:true};
          },
        onBizResultCallback:()=>{},getInstance:()=>{},
-@@ -3359,6 +3400,14 @@
+@@ -3359,6 +3446,14 @@
        if(window.__acReceiptSent||Date.now()-t0>180000)return;
        return new Promise(r=>setTimeout(r,500)).then(pollReceipt);
      })();
@@ -156,7 +253,7 @@
      window.__acReceiptSent=false;
      msg("滑块验证通过 ✓","ok");
    }else{
-@@ -3396,14 +3445,52 @@
+@@ -3396,14 +3491,52 @@
  </script></body></html>`;
  }
  
