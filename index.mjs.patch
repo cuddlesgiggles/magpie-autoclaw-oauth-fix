@@ -1,0 +1,104 @@
+--- autoclaw-patch-20261208/index.mjs	2026-12-08 16:24:32.516302200 +0800
++++ C:/Users/cuddl/.config/magpie/plugins/node_modules/@magpie-community/opencode-autoclaw-auth/index.mjs	2026-12-08 16:27:15.643767300 +0800
+@@ -1332,6 +1332,26 @@
+   return { status: response.status, code: parsed.code, msg: parsed.msg ?? parsed.message, data: parsed.data, banned: bannedSaid(parsed) };
+ }
+ 
++/**
++ * 登录类错误码 → 可执行文案。
++ * 上游 msg 是「人话翻译层」，会故意返回与真实含义不符的文案
++ * （实测 631002 msg 写成「当前版本已停止服务，请前往官网下载最新版」，
++ *  实际含义是「缺失风控验证」），直接透传会把人引向完全错误的排查方向。
++ */
++const AUTH_ERR_TEXT = {
++  400001: "请求参数有误，请检查后重试",
++  630101: "获取验证码过于频繁，请稍后再试",
++  630202: "验证码不正确，请检查后重试",
++  631001: "授权码无效或已过期，请重新点击登录",
++  630014: "风控验证未通过，请重新完成滑块验证后再点「继续授权」",
++  631002: "缺少风控验证（滑块未完成或回执已过期），请重新完成安全验证后再试",
++  410000: "登录态无效，请重新获取 accessToken",
++};
++function authErrorText(r, fallback) {
++  const code = Number(r && r.code);
++  return (code && AUTH_ERR_TEXT[code]) || String((r && (r.msg || r.message)) || fallback || `code ${code}`);
++}
++
+ /** 验证码必须按数字发送（服务端按类型校验，字符串 → 400001）。 */
+ function codeValue(code) {
+   const s = (code ?? "").trim();
+@@ -2986,7 +3006,7 @@
+           base: CN_HOST,
+         });
+         if (res.code !== 0 || !res.data?.access_token) {
+-          return { type: "failed", error: `登录失败: ${res.msg ?? `code ${res.code}`}` };
++          return { type: "failed", error: `登录失败: ${authErrorText(res)}` };
+         }
+         const t = tokenFields(res.data);
+         // GUI 显示名：拉 user-profile 取昵称/手机号（登录响应的 user_name 常为空 → 显示「已登录」）
+@@ -3155,7 +3175,7 @@
+           method: "POST", body: JSON.stringify(bodyObj), base: GLOBAL_HOST,
+         });
+         if (r.code !== 0 || !r.data) {
+-          send(200, "application/json", JSON.stringify({ error: `获取授权页失败: ${r.msg ?? `code ${r.code}`}` }));
++          send(200, "application/json", JSON.stringify({ error: `获取授权页失败: ${authErrorText(r)}` }));
+           return;
+         }
+         const authorizeUrl = String(r.data.oauth_url ?? r.data.url ?? r.data.login_url ?? r.data.auth_url ?? r.data.verify_url ?? "");
+@@ -3239,7 +3259,7 @@
+ 
+   return {
+     url: `http://127.0.0.1:${fixedPort}/${keyed}`, // The host opens this only after listen succeeds.
+-    instructions: `本地登录页已就绪（未自动打开时手动访问 http://127.0.0.1:${fixedPort}/${keyed} ）：请完成滑块验证并登录授权，完成后自动返回 magpie。`,
++    instructions: `本地登录页已就绪（未自动打开时手动访问 http://127.0.0.1:${fixedPort}/${keyed} ）：请完成滑块验证并登录授权，完成后自动返回 magpie。若滑块在此窗口加载失败，请把上面这个完整地址复制到系统浏览器（Edge/Chrome）打开完成验证，回调仍会回到 magpie。`,
+     method: "auto",
+     async callback() {
+       const port = await serverReady;
+@@ -3254,7 +3274,7 @@
+           base: GLOBAL_HOST,
+         });
+         if (res.code !== 0 || !res.data?.access_token) {
+-          return { type: "failed", error: `登录失败: ${res.msg ?? `code ${res.code}`}` };
++          return { type: "failed", error: `登录失败: ${authErrorText(res)}` };
+         }
+         const t = tokenFields(res.data);
+         // GUI 显示名：拉 user-profile 取昵称（Google/z.ai 账号通常有昵称或邮箱）
+@@ -3335,7 +3355,10 @@
+     msg("正在加载安全验证组件…","warn");
+     await loadCaptchaLib();
+     if(!window.initAliyunCaptcha){
+-      msg("验证组件加载失败（网络/广告拦截），请刷新重试","err");return;
++      msg("验证组件加载失败（网络/广告拦截），请刷新重试","err");
++      var rb=document.createElement("button");rb.className="primary";rb.textContent="重试";
++      rb.onclick=()=>location.reload();document.getElementById("steps").appendChild(rb);
++      return;
+     }
+     // ⚠️ 官方流程：init → warmup ≥2.1s → 程序化 click 隐藏按钮 → 组件弹出验证窗。
+     // click 太快组件未就绪 → 弹出空白框（实测踩坑）。等待 2.3s。
+@@ -3344,7 +3367,10 @@
+         captchaVerifyCallback:(params)=>{
+           const receipt=typeof params==="string"?params:(params&&typeof params.captchaVerifyParam==="string"?params.captchaVerifyParam:JSON.stringify(params||{}));
+           fetch("/captcha${q}",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({receipt})})
+-            .then(()=>{window.__acReceiptSent=true;}).catch(()=>{window.__acReceiptSent=true;});
++            .then(r=>r.json())
++            // 只有服务端确认已存下回执才算通过；否则放行会触发上游 631002
++            .then(j=>{window.__acReceiptSent=!!(j&&j.ok);})
++            .catch(()=>{window.__acReceiptSent=false;});
+           return {captchaResult:true};
+         },
+       onBizResultCallback:()=>{},getInstance:()=>{},
+@@ -3359,6 +3385,14 @@
+       if(window.__acReceiptSent||Date.now()-t0>180000)return;
+       return new Promise(r=>setTimeout(r,500)).then(pollReceipt);
+     })();
++    // ⚠️ 必须拿到真实回执才能放行。旧版无论是否上报都写「验证通过」并解锁
++    // 「继续授权」，于是无回执请求打上游 → 631002，msg 又谎称「版本停止服务」。
++    if(!window.__acReceiptSent){
++      msg("安全验证未完成（超时/被拦截），请点「重试」重新验证；切勿直接继续授权","err");
++      var rb=document.createElement("button");rb.className="primary";rb.textContent="重试";
++      rb.onclick=()=>location.reload();document.getElementById("steps").appendChild(rb);
++      return;
++    }
+     window.__acReceiptSent=false;
+     msg("滑块验证通过 ✓","ok");
+   }else{
