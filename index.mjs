@@ -3061,6 +3061,8 @@ async function startLocalOAuth(vendor, openFn) {
     oauthState: "",
     // /open-auth 从上游授权页地址里读出的 state；回调必须原样带回（防 login CSRF）
     expectedOauthState: null,
+    // 回调页轮询用：换 token 的真实结果（旧版在换 token 前就显示「授权成功」，失败也成功）
+    final: { phase: "running", account: "", error: "" },
     error: null,
   };
   const waiters = [];
@@ -3207,7 +3209,7 @@ async function startLocalOAuth(vendor, openFn) {
         state.oauthCode = code;
         state.oauthState = cbState;
         notify();
-        send(200, "text/html; charset=utf-8", callbackPageHtml(true));
+        send(200, "text/html; charset=utf-8", callbackPageHtml(true, undefined, pageKey));
       } else {
         // 拒收但不动会话状态：之后到达的合法回调仍能完成登录
         const note = !code ? undefined
@@ -3215,6 +3217,12 @@ async function startLocalOAuth(vendor, openFn) {
           : "回调校验失败（state 不匹配），已拒绝——请回 magpie 重新登录。";
         send(200, "text/html; charset=utf-8", callbackPageHtml(false, note));
       }
+      return;
+    }
+
+    // 回调页用它取「换 token 的真实结果」，避免未完成就显示成功
+    if (url.pathname === "/status") {
+      send(200, "application/json", JSON.stringify(state.final ?? { phase: "running" }));
       return;
     }
 
@@ -3274,12 +3282,15 @@ async function startLocalOAuth(vendor, openFn) {
           base: GLOBAL_HOST,
         });
         if (res.code !== 0 || !res.data?.access_token) {
-          return { type: "failed", error: `登录失败: ${authErrorText(res)}` };
+          const why = `登录失败: ${authErrorText(res)}`;
+          state.final = { phase: "error", account: "", error: why };
+          return { type: "failed", error: why };
         }
         const t = tokenFields(res.data);
         // GUI 显示名：拉 user-profile 取昵称（Google/z.ai 账号通常有昵称或邮箱）
         const profile = await fetchUserProfile(t.access, GLOBAL_HOST, deviceId);
         const displayName = accountDisplayName(profile, `${vendor} 账号`);
+        state.final = { phase: "ok", account: displayName, error: "" };
         return {
           type: "success",
           ...t,
@@ -3287,9 +3298,13 @@ async function startLocalOAuth(vendor, openFn) {
           email: displayName,
           uid: nonEmptyString(res.data.user_id) ?? undefined,
         };
+      } catch (e) {
+        state.final = { phase: "error", account: "", error: String(e?.message ?? e) };
+        throw e;
       } finally {
         sessionDone = true;
-        closeServer();
+        // 让回调页先取走真实结果（页面 400ms 轮询一次），再释放端口
+        setTimeout(closeServer, 15_000);
       }
     },
   };
@@ -3430,14 +3445,52 @@ boot().catch((e)=>msg("初始化失败："+e.message,"err"));
 </script></body></html>`;
 }
 
-/** 授权回调落地页；note 覆盖默认文案（如 state 校验被拒的原因）。 */
-function callbackPageHtml(ok, note) {
+/** 授权回调落地页；note 覆盖默认文案（如 state 校验被拒的原因）。
+ *  ok=true 时页面先显示「处理中」并轮询 /status：只有换到 token 才显示成功，
+ *  换 token 失败会把真实原因显示出来（旧版在换 token 之前就写「授权成功」）。 */
+function callbackPageHtml(ok, note, pageKey = "") {
+  if (!ok) {
+    return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>AutoClaw 登录</title>
+<style>body{font-family:-apple-system,"PingFang SC",sans-serif;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;background:#f5f6fa}
+.c{background:#fff;border-radius:16px;box-shadow:0 8px 30px rgba(0,0,0,.08);padding:40px 48px;text-align:center;max-width:520px}
+h1{font-size:18px;margin:0 0 8px;color:#d43c3c}</style></head>
+<body><div class="c"><h1>✗ 授权失败</h1>
+<p style="color:#666;font-size:14px">${note ?? "回调缺少 code，请回 magpie 重试。"}</p></div></body></html>`;
+  }
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>AutoClaw 登录</title>
 <style>body{font-family:-apple-system,"PingFang SC",sans-serif;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;background:#f5f6fa}
-.c{background:#fff;border-radius:16px;box-shadow:0 8px 30px rgba(0,0,0,.08);padding:40px 48px;text-align:center}
-h1{font-size:18px;margin:0 0 8px;color:${ok ? "#1a9c5b" : "#d43c3c"}}</style></head>
-<body><div class="c"><h1>${ok ? "✓ 授权成功" : "✗ 授权失败"}</h1>
-<p style="color:#666;font-size:14px">${note ?? (ok ? "正在返回 magpie 完成登录，本页可以关闭。" : "回调缺少 code，请回 magpie 重试。")}</p></div></body></html>`;
+.c{background:#fff;border-radius:16px;box-shadow:0 8px 30px rgba(0,0,0,.08);padding:40px 48px;text-align:center;max-width:560px}
+h1{font-size:18px;margin:0 0 10px;color:#4f6ef7}
+p{color:#666;font-size:14px;line-height:1.6;margin:6px 0}</style></head>
+<body><div class="c"><h1 id="t">正在完成登录…</h1>
+<p id="m">正在用授权码换取登录凭据，请稍候（不要关闭本页）。</p></div>
+<script>
+(function(){
+ var KEY=${JSON.stringify(pageKey || "")};
+ var t=document.getElementById("t"),m=document.getElementById("m"),n=0;
+ function poll(){
+  n++;
+  fetch("/status?k="+encodeURIComponent(KEY),{cache:"no-store"})
+   .then(function(r){return r.json();})
+   .then(function(j){
+     if(j.phase==="ok"){
+       t.textContent="✓ 登录成功";t.style.color="#1a9c5b";
+       m.textContent="已登录账号："+(j.account||"未知")+"。已返回 magpie，本页可关闭。若列表里没有新增条目，说明该账号之前已添加过（同一账号只会保留一条）。";
+       return;
+     }
+     if(j.phase==="error"){
+       t.textContent="✗ 登录失败";t.style.color="#d43c3c";
+       m.textContent=j.error||"未知错误，请回 magpie 重试。";
+       return;
+     }
+     if(n<75)setTimeout(poll,400);
+     else {t.textContent="处理超时";t.style.color="#d43c3c";m.textContent="未能确认登录结果，请回 magpie 查看账号列表。";}
+   })
+   .catch(function(){ if(n<75)setTimeout(poll,400); });
+ }
+ setTimeout(poll,300);
+})();
+</script></body></html>`;
 }
 
 // ---------------------------------------------------------------------------
